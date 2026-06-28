@@ -1,0 +1,34 @@
+{
+  "name": "vibesafe",
+  "version": "0.1.0",
+  "description": "Run this before you ship your AI-built app. Finds the security holes that leak your users' data — your database left open, your secret keys exposed — in plain English, with the exact fix.",
+  "bin": {
+    "vibesafe": "index.js"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node index.js"
+  },
+  "keywords": [
+    "security",
+    "vibe-coding",
+    "supabase",
+    "rls",
+    "lovable",
+    "bolt",
+    "cursor",
+    "replit",
+    "ai",
+    "secrets",
+    "scanner"
+  ],
+  "author": "Matthew Allan",
+  "license": "MIT",
+  "files": [
+    "index.js",
+    "README.md"
+  ]
+}
