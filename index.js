@@ -102,6 +102,8 @@ const SECRET_PATTERNS = [
     why: "A GitHub personal access token. This can give access to your repos." },
   { name: "Private key", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/g, sev: "red",
     why: "A private key is sitting in your code. These must stay secret, always." },
+  { name: "Supabase secret key", re: /sb_secret_[A-Za-z0-9_]{20,}/g, sev: "red",
+    why: "Your Supabase secret key. It bypasses all security rules — it must never be in client code." },
 ];
 
 function findServiceRoleKeys(text) {
@@ -132,6 +134,11 @@ function findSupabaseCreds(allText) {
         break;
       }
     } catch { /* skip */ }
+  }
+  // New Supabase key format (sb_publishable_...) used by projects created in 2025+.
+  if (!anonKey) {
+    const pub = allText.match(/sb_publishable_[A-Za-z0-9_]{20,}/);
+    if (pub) anonKey = pub[0];
   }
   return { url, anonKey };
 }
@@ -199,34 +206,49 @@ function checkEnvCommitted() {
 async function checkSupabaseOpen(url, anonKey) {
   if (!url || !anonKey) return { tested: false };
   if (typeof fetch !== "function") return { tested: false, reason: "node-too-old" };
-  const headers = { apikey: anonKey, Authorization: `Bearer ${anonKey}` };
-  let tables = [];
+  // JWT keys go in both apikey and Authorization; new sb_publishable_ keys authenticate via apikey alone.
+  const isJwt = anonKey.startsWith("eyJ");
+  const headers = isJwt ? { apikey: anonKey, Authorization: `Bearer ${anonKey}` } : { apikey: anonKey };
+  const tables = new Set();
+
+  // 1) Try the schema-listing endpoint (works with legacy anon JWT keys).
   try {
     const res = await fetch(`${url}/rest/v1/`, { headers });
     if (res.ok) {
       const spec = await res.json();
-      if (spec && spec.definitions) tables = Object.keys(spec.definitions);
-      else if (spec && spec.paths) tables = Object.keys(spec.paths).map((p) => p.replace(/^\//, "")).filter((p) => p && !p.startsWith("rpc"));
+      if (spec && spec.definitions) Object.keys(spec.definitions).forEach((t) => tables.add(t));
+      else if (spec && spec.paths) Object.keys(spec.paths).map((p) => p.replace(/^\//, "")).forEach((t) => { if (t && !t.startsWith("rpc")) tables.add(t); });
     }
   } catch {
     return { tested: false, reason: "no-network" };
   }
-  tables = tables.filter((t) => t && !t.includes("{") && t !== "rpc");
-  if (tables.length === 0) return { tested: true, exposed: [], empties: 0, foundTables: false };
 
+  // 2) Also probe common table names directly. The new sb_publishable_ keys can't list the
+  //    schema, so this is the only way to find exposed tables with them.
+  const COMMON = ["profiles", "users", "user", "accounts", "account", "customers", "clients",
+    "contacts", "leads", "subscribers", "members", "posts", "comments", "messages", "chats",
+    "conversations", "todos", "tasks", "notes", "orders", "payments", "invoices", "transactions",
+    "products", "items", "bookings", "reservations", "appointments", "reviews", "feedback",
+    "waitlist", "emails", "submissions", "forms", "files", "documents", "events", "settings",
+    "teams", "organizations", "projects", "tickets", "data"];
+  COMMON.forEach((t) => tables.add(t));
+
+  const list = [...tables].filter((t) => t && !t.includes("{") && t !== "rpc");
   const exposed = [];
-  let empties = 0;
-  for (const t of tables.slice(0, 30)) {
+  let empties = 0, alive = 0;
+  for (const t of list.slice(0, 70)) {
     try {
       const res = await fetch(`${url}/rest/v1/${encodeURIComponent(t)}?select=*&limit=1`, { headers });
-      if (res.ok) {
+      if (res.status === 200) {
+        alive++;
         const rows = await res.json();
         if (Array.isArray(rows) && rows.length > 0) exposed.push({ table: t, sampleCols: Object.keys(rows[0]).slice(0, 6) });
-        else empties++; // 200 + empty: protected OR just an empty table — can't tell
+        else empties++; // exists + readable but empty (or RLS-filtered) — can't tell apart
       }
+      // 404/400 = table doesn't exist; 401/403 = protected — skip
     } catch { /* skip */ }
   }
-  return { tested: true, exposed, empties, foundTables: true, totalTables: tables.length };
+  return { tested: true, exposed, empties, foundTables: alive > 0 };
 }
 
 // ---------- Firebase open? ----------
