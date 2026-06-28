@@ -2,20 +2,21 @@
 /*
  * vibesafe — run this before you ship your AI-built app.
  *
- * It checks the three things that most often leak a vibe-coded app's data:
+ * Checks the things that most often leak a vibe-coded app's data:
  *   1. Secret keys left in your code (Stripe, OpenAI, Supabase service key, etc.)
- *   2. Your .env (passwords/keys file) accidentally uploaded to GitHub
+ *   2. Your .env (passwords/keys file) accidentally uploaded to Git
  *   3. Your Supabase database left open to the whole internet (RLS off)
+ *   4. Your Firebase database left open to the whole internet
  *
  * Zero dependencies. Reads your project, never changes it, never sends your code anywhere.
- * The only network calls go straight to YOUR Supabase URL to test if it's open.
+ * The only network calls go straight to YOUR database to test if it's open.
  */
 
 import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { join, relative, extname, basename } from "node:path";
 import { execSync } from "node:child_process";
 
-// ---------- tiny color helpers (no deps) ----------
+// ---------- color (no deps) ----------
 const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
 const c = (code, s) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s);
 const red = (s) => c("31", s);
@@ -26,19 +27,18 @@ const dim = (s) => c("2", s);
 const cyan = (s) => c("36", s);
 
 const ROOT = process.cwd();
-const findings = []; // {level: 'red'|'yellow'|'green', title, detail, fix}
 
 // ---------- file walking ----------
 const SKIP_DIRS = new Set([
   "node_modules", ".git", "dist", "build", ".next", ".nuxt", "out",
   ".vercel", ".netlify", "coverage", ".cache", ".turbo", "vendor",
-  ".expo", "ios", "android", ".svelte-kit",
+  ".expo", "ios", "android", ".svelte-kit", "__pycache__",
 ]);
 const SCAN_EXT = new Set([
   ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte", ".astro", ".mjs", ".cjs",
   ".html", ".env", ".json", ".py", ".rb", ".go", ".php", ".txt", ".yml", ".yaml",
 ]);
-const MAX_FILE_BYTES = 2 * 1024 * 1024; // skip files > 2MB
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
 
 function walk(dir, files = []) {
   let entries;
@@ -52,25 +52,43 @@ function walk(dir, files = []) {
       const ext = extname(e.name);
       const isEnv = e.name === ".env" || e.name.startsWith(".env");
       if (SCAN_EXT.has(ext) || isEnv) {
-        try {
-          if (statSync(full).size <= MAX_FILE_BYTES) files.push(full);
-        } catch { /* ignore */ }
+        try { if (statSync(full).size <= MAX_FILE_BYTES) files.push(full); } catch { /* ignore */ }
       }
     }
   }
   return files;
 }
 
+// ---------- helpers: placeholders + masking + line numbers ----------
+function isPlaceholder(tok) {
+  const low = tok.toLowerCase();
+  const bad = ["xxx", "your", "example", "placeholder", "changeme", "change_me",
+    "replace", "dummy", "sample", "here", "redacted", "123456789", "abcdefghij",
+    "test_key", "fake", "mykey", "my_key", "todo", "000000", "aaaa", "<", ">", "{{", "}}"];
+  if (bad.some((b) => low.includes(b))) return true;
+  const uniq = new Set(tok.replace(/[^a-z0-9]/gi, "")).size;
+  if (uniq < 6) return true; // very low variety = not a real key
+  return false;
+}
+function mask(s) {
+  if (s.length <= 12) return s.slice(0, 3) + "…";
+  return s.slice(0, 7) + "…" + s.slice(-3);
+}
+function lineOf(text, index) {
+  let n = 1;
+  for (let i = 0; i < index && i < text.length; i++) if (text[i] === "\n") n++;
+  return n;
+}
+
 // ---------- secret patterns ----------
-// Each: name, regex, where it's dangerous, the plain fix.
 const SECRET_PATTERNS = [
   { name: "Stripe secret key", re: /sk_live_[0-9a-zA-Z]{16,}/g, sev: "red",
-    why: "This is your LIVE Stripe key. Anyone who finds it can charge cards and move your money." },
+    why: "Your LIVE Stripe key. Anyone who finds it can charge cards and move your money." },
   { name: "Stripe test secret key", re: /sk_test_[0-9a-zA-Z]{16,}/g, sev: "yellow",
-    why: "A Stripe test key. Not live money, but it should never be public." },
+    why: "A Stripe test key. Not live money, but it shouldn't be public." },
   { name: "Stripe restricted key", re: /rk_live_[0-9a-zA-Z]{16,}/g, sev: "red",
     why: "A live Stripe restricted key. Should never be public." },
-  { name: "OpenAI API key", re: /sk-(?:proj-)?[A-Za-z0-9_-]{20,}/g, sev: "red",
+  { name: "OpenAI API key", re: /sk-(?!ant-)(?:proj-)?[A-Za-z0-9_-]{32,}/g, sev: "red",
     why: "Your OpenAI key. Anyone who finds it can run up your bill." },
   { name: "Anthropic API key", re: /sk-ant-[A-Za-z0-9_-]{20,}/g, sev: "red",
     why: "Your Anthropic (Claude) key. Anyone who finds it can run up your bill." },
@@ -82,48 +100,49 @@ const SECRET_PATTERNS = [
     why: "A GitHub access token. This can give access to your repos." },
   { name: "GitHub fine-grained token", re: /github_pat_[A-Za-z0-9_]{50,}/g, sev: "red",
     why: "A GitHub personal access token. This can give access to your repos." },
-  { name: "Private key block", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/g, sev: "red",
-    why: "A private key is sitting in your code. These are meant to stay secret, always." },
+  { name: "Private key", re: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/g, sev: "red",
+    why: "A private key is sitting in your code. These must stay secret, always." },
 ];
 
-// A Supabase/JWT token that carries the service_role (god-mode) claim.
 function findServiceRoleKeys(text) {
   const hits = [];
-  const jwtRe = /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
+  const jwtRe = /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g;
   let m;
   while ((m = jwtRe.exec(text)) !== null) {
-    const token = m[0];
     try {
-      const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64").toString("utf8"));
-      if (payload && payload.role === "service_role") hits.push(token);
+      const payload = JSON.parse(Buffer.from(m[0].split(".")[1], "base64").toString("utf8"));
+      if (payload && payload.role === "service_role") hits.push({ token: m[0], line: lineOf(text, m.index) });
     } catch { /* not a readable jwt */ }
   }
   return hits;
 }
 
-// Find a Supabase project URL and an anon key, so we can test if the DB is open.
 function findSupabaseCreds(allText) {
   const urlMatch = allText.match(/https:\/\/([a-z0-9]{16,})\.supabase\.co/);
   let url = urlMatch ? `https://${urlMatch[1]}.supabase.co` : null;
   let anonKey = null;
-  const jwtRe = /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g;
+  const jwtRe = /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}/g;
   let m;
   while ((m = jwtRe.exec(allText)) !== null) {
     try {
       const payload = JSON.parse(Buffer.from(m[0].split(".")[1], "base64").toString("utf8"));
-      if (payload && payload.role === "anon") { anonKey = m[0]; if (!url && payload.ref) url = `https://${payload.ref}.supabase.co`; break; }
+      if (payload && payload.role === "anon") {
+        anonKey = m[0];
+        if (!url && payload.ref) url = `https://${payload.ref}.supabase.co`;
+        break;
+      }
     } catch { /* skip */ }
   }
   return { url, anonKey };
 }
 
-// ---------- CHECK 1 + the NEXT_PUBLIC trap, while scanning files ----------
+// ---------- scan files for secrets ----------
 function scanForSecrets(files) {
-  const dangerousPublicPrefix = /(?:NEXT_PUBLIC_|VITE_|REACT_APP_|EXPO_PUBLIC_|PUBLIC_)[A-Z0-9_]*(?:SECRET|SERVICE_ROLE|PRIVATE|STRIPE_SECRET|API_KEY|TOKEN|PASSWORD)[A-Z0-9_]*/g;
+  const publicTrap = /(?:NEXT_PUBLIC_|VITE_|REACT_APP_|EXPO_PUBLIC_|PUBLIC_)[A-Z0-9_]*(?:SECRET|SERVICE_ROLE|PRIVATE|STRIPE_SECRET|API_KEY|TOKEN|PASSWORD)[A-Z0-9_]*/g;
   let allText = "";
-  const secretHits = []; // {file, name, why, sev}
-  const publicTrapHits = [];
-  const serviceRoleHits = [];
+  const secretHits = [];     // {file,name,why,sev,line,masked}
+  const publicTrapHits = []; // {file,varName,line}
+  const serviceRoleHits = [];// {file,line}
 
   for (const f of files) {
     let text;
@@ -132,27 +151,28 @@ function scanForSecrets(files) {
     const rel = relative(ROOT, f);
 
     // .env is the CORRECT place for secrets — don't flag keys inside it as "leaked in code".
-    // The real .env risk (it being committed to git) is handled by checkEnvCommitted().
+    // The real .env risk (being committed to git) is handled separately.
     const isEnvFile = basename(f) === ".env" || basename(f).startsWith(".env");
     if (isEnvFile) continue;
 
     for (const p of SECRET_PATTERNS) {
       p.re.lastIndex = 0;
-      if (p.re.test(text)) secretHits.push({ file: rel, name: p.name, why: p.why, sev: p.sev });
+      let m;
+      while ((m = p.re.exec(text)) !== null) {
+        if (isPlaceholder(m[0])) continue; // skip fake/example keys
+        secretHits.push({ file: rel, name: p.name, why: p.why, sev: p.sev, line: lineOf(text, m.index), masked: mask(m[0]) });
+      }
     }
-    for (const t of findServiceRoleKeys(text)) {
-      serviceRoleHits.push({ file: rel });
-    }
-    dangerousPublicPrefix.lastIndex = 0;
+    for (const s of findServiceRoleKeys(text)) serviceRoleHits.push({ file: rel, line: s.line });
+
+    publicTrap.lastIndex = 0;
     let pm;
-    while ((pm = dangerousPublicPrefix.exec(text)) !== null) {
-      publicTrapHits.push({ file: rel, varName: pm[0] });
-    }
+    while ((pm = publicTrap.exec(text)) !== null) publicTrapHits.push({ file: rel, varName: pm[0], line: lineOf(text, pm.index) });
   }
   return { allText, secretHits, publicTrapHits, serviceRoleHits };
 }
 
-// ---------- CHECK 2: is .env committed to git? ----------
+// ---------- .env committed? ----------
 function checkEnvCommitted() {
   let tracked = [];
   try {
@@ -175,9 +195,8 @@ function checkEnvCommitted() {
   return { isGitRepo: true, committed, gitignoreHasEnv };
 }
 
-// ---------- CHECK 3: is the Supabase database open to the world? ----------
+// ---------- Supabase open? ----------
 async function checkSupabaseOpen(url, anonKey) {
-  // Returns {tested:false} if we can't test, else {tested:true, exposed:[...], checked:n}
   if (!url || !anonKey) return { tested: false };
   if (typeof fetch !== "function") return { tested: false, reason: "node-too-old" };
   const headers = { apikey: anonKey, Authorization: `Bearer ${anonKey}` };
@@ -186,7 +205,6 @@ async function checkSupabaseOpen(url, anonKey) {
     const res = await fetch(`${url}/rest/v1/`, { headers });
     if (res.ok) {
       const spec = await res.json();
-      // Supabase returns an OpenAPI spec; tables are the keys under "definitions" or "paths".
       if (spec && spec.definitions) tables = Object.keys(spec.definitions);
       else if (spec && spec.paths) tables = Object.keys(spec.paths).map((p) => p.replace(/^\//, "")).filter((p) => p && !p.startsWith("rpc"));
     }
@@ -194,27 +212,50 @@ async function checkSupabaseOpen(url, anonKey) {
     return { tested: false, reason: "no-network" };
   }
   tables = tables.filter((t) => t && !t.includes("{") && t !== "rpc");
-  if (tables.length === 0) return { tested: true, exposed: [], checked: 0, foundTables: false };
+  if (tables.length === 0) return { tested: true, exposed: [], empties: 0, foundTables: false };
 
   const exposed = [];
-  let checked = 0;
-  for (const t of tables.slice(0, 25)) {
-    checked++;
+  let empties = 0;
+  for (const t of tables.slice(0, 30)) {
     try {
       const res = await fetch(`${url}/rest/v1/${encodeURIComponent(t)}?select=*&limit=1`, { headers });
       if (res.ok) {
         const rows = await res.json();
-        if (Array.isArray(rows) && rows.length > 0) {
-          exposed.push({ table: t, sampleCols: Object.keys(rows[0]).slice(0, 6) });
-        }
+        if (Array.isArray(rows) && rows.length > 0) exposed.push({ table: t, sampleCols: Object.keys(rows[0]).slice(0, 6) });
+        else empties++; // 200 + empty: protected OR just an empty table — can't tell
       }
-    } catch { /* skip table */ }
+    } catch { /* skip */ }
   }
-  return { tested: true, exposed, checked, foundTables: true };
+  return { tested: true, exposed, empties, foundTables: true, totalTables: tables.length };
+}
+
+// ---------- Firebase open? ----------
+async function checkFirebaseOpen(allText) {
+  const usesFirebase = /firebase/i.test(allText) || /firestore/i.test(allText);
+  if (!usesFirebase) return { used: false };
+  if (typeof fetch !== "function") return { used: true, rtdb: { tested: false }, usesFirestore: /firestore/i.test(allText) };
+
+  const m = allText.match(/https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)?\.(?:firebaseio\.com|firebasedatabase\.app)/i);
+  let rtdb = null;
+  if (m) {
+    const url = m[0];
+    try {
+      const res = await fetch(`${url}/.json?shallow=true`);
+      if (res.ok) {
+        const data = await res.json();
+        if (data && typeof data === "object" && Object.keys(data).length > 0) rtdb = { open: true, url, keys: Object.keys(data).slice(0, 6) };
+        else rtdb = { open: false, url }; // null/empty
+      } else {
+        rtdb = { open: false, url, denied: true }; // permission denied = good
+      }
+    } catch { rtdb = { tested: false, url }; }
+  }
+  const usesFirestore = /firestore/i.test(allText);
+  return { used: true, rtdb, usesFirestore };
 }
 
 // ---------- report ----------
-function line() { console.log(dim("─".repeat(58))); }
+function line() { console.log(dim("─".repeat(60))); }
 
 async function main() {
   const args = process.argv.slice(2);
@@ -226,9 +267,9 @@ Usage:
   npx vibesafe            run all checks in the current folder
   npx vibesafe --help     show this help
 
-It checks for: leaked secret keys, an uploaded .env file, and a
-Supabase database left open to the internet. It never changes your
-code and never sends your code anywhere.
+Checks for: leaked secret keys, an uploaded .env file, and a Supabase
+or Firebase database left open to the internet. Never changes your code,
+never sends your code anywhere.
 `);
     return;
   }
@@ -239,62 +280,87 @@ code and never sends your code anywhere.
   console.log("");
 
   const files = walk(ROOT);
-  const { allText, secretHits, publicTrapHits, serviceRoleHits } = scanForSecrets(files);
+  let { allText, secretHits, publicTrapHits, serviceRoleHits } = scanForSecrets(files);
   const env = checkEnvCommitted();
   const { url, anonKey } = findSupabaseCreds(allText);
   const supa = await checkSupabaseOpen(url, anonKey);
+  const fb = await checkFirebaseOpen(allText);
+
+  // Firebase WEB api keys (AIza...) are public by design — don't cry wolf about them.
+  if (fb.used) secretHits = secretHits.filter((h) => h.name !== "Google API key");
 
   let redCount = 0, yelCount = 0;
+  const todo = []; // ordered "fix this first" list
 
-  // ---- Result: open database (the big one) ----
+  // ---- open Supabase database ----
   if (supa.tested && supa.exposed && supa.exposed.length > 0) {
     redCount++;
-    console.log("  " + bold(`🔴 Anyone on the internet can read your database right now.`));
-    console.log("     Your Supabase tables are not protected. Using only the public key,");
-    console.log("     this tool just read real rows from:");
-    for (const e of supa.exposed) {
-      console.log("       " + bold(e.table) + dim(`  (columns: ${e.sampleCols.join(", ")}${e.sampleCols.length >= 6 ? ", …" : ""})`));
-    }
-    console.log(green("     FIX: ") + "Turn on Row Level Security (RLS) for these tables in Supabase.");
-    console.log(dim("       Supabase → Authentication → Policies → enable RLS on each table,"));
-    console.log(dim("       then add a policy so users only see their own rows."));
+    todo.push("Turn on Row Level Security (RLS) for your exposed Supabase tables.");
+    console.log("  " + bold("🔴 Anyone on the internet can read your database right now."));
+    console.log("     Using only your PUBLIC key (no login), this tool just read real rows from:");
+    for (const e of supa.exposed) console.log("       " + bold(e.table) + dim(`  (columns: ${e.sampleCols.join(", ")}${e.sampleCols.length >= 6 ? ", …" : ""})`));
+    console.log("     " + dim("If a table is meant to be public (like blog posts) that's fine — but"));
+    console.log("     " + dim("anything with user data needs to be locked down."));
+    console.log(green("     FIX: ") + "Supabase → turn on RLS for these tables, then add a policy so each");
+    console.log(dim("       user only sees their own rows."));
     console.log("");
   } else if (supa.tested && supa.foundTables) {
-    console.log("  " + green("🟢 Your database did not return data to the public key.") + dim(" (looks protected)"));
+    console.log("  " + green("🟢 Good sign: your Supabase tables didn't hand data to the public key."));
+    if (supa.empties > 0) console.log(dim(`     (Note: ${supa.empties} table(s) were empty, so I couldn't fully confirm them — make sure RLS is on for those too.)`));
     console.log("");
   } else if (url && !supa.tested) {
     yelCount++;
-    console.log("  " + yellow("🟡 You use Supabase, but I couldn't test it from here.") );
+    todo.push("Confirm Row Level Security (RLS) is ON for every Supabase table.");
+    console.log("  " + yellow("🟡 You use Supabase, but I couldn't test it from here."));
     console.log(dim("     Make sure Row Level Security (RLS) is ON for every table before you ship."));
     console.log("");
   }
 
-  // ---- Result: service_role key in code ----
-  if (serviceRoleHits.length > 0) {
+  // ---- open Firebase database ----
+  if (fb.used && fb.rtdb && fb.rtdb.open) {
     redCount++;
-    const f = [...new Set(serviceRoleHits.map((h) => h.file))];
-    console.log("  " + bold("🔴 Your Supabase SERVICE key (god-mode) is in your code."));
-    console.log("     This key ignores all security rules. If it ships to the browser,");
-    console.log("     anyone can read and delete everything.");
-    console.log(dim("     Found in: " + f.join(", ")));
-    console.log(green("     FIX: ") + "Remove it from any client/frontend code. It belongs ONLY on a server.");
-    console.log(dim("       Then rotate it in Supabase → Settings → API (the old one is burned)."));
+    todo.push("Lock down your Firebase Realtime Database rules (it's wide open).");
+    console.log("  " + bold("🔴 Your Firebase database is open to the whole internet."));
+    console.log("     Without logging in, this tool just read your data at:");
+    console.log("       " + bold(fb.rtdb.url) + dim(fb.rtdb.keys && fb.rtdb.keys.length ? `  (top sections: ${fb.rtdb.keys.join(", ")})` : ""));
+    console.log(green("     FIX: ") + "Firebase Console → Realtime Database → Rules → require auth");
+    console.log(dim("       (change \".read\"/\".write\": true to require request.auth)."));
+    console.log("");
+  } else if (fb.used && fb.usesFirestore) {
+    yelCount++;
+    todo.push("Check your Firestore security rules aren't in open/test mode.");
+    console.log("  " + yellow("🟡 You use Firebase/Firestore — I can't test its rules from here."));
+    console.log(dim("     Make sure your rules aren't still in \"test mode\" (open to everyone)."));
+    console.log(green("     FIX: ") + "Firebase Console → Firestore → Rules → require request.auth.");
     console.log("");
   }
 
-  // ---- Result: leaked secrets ----
+  // ---- service_role key in code ----
+  if (serviceRoleHits.length > 0) {
+    redCount++;
+    todo.push("Remove your Supabase service (god-mode) key from client code and rotate it.");
+    console.log("  " + bold("🔴 Your Supabase SERVICE key (god-mode) is in your code."));
+    console.log("     This key ignores ALL security rules. If it ships to the browser, anyone");
+    console.log("     can read and delete everything.");
+    for (const h of serviceRoleHits) console.log(dim(`     in ${h.file}:${h.line}`));
+    console.log(green("     FIX: ") + "Use it ONLY on a server, never in frontend code. Then rotate it in");
+    console.log(dim("       Supabase → Settings → API (the old one is burned)."));
+    console.log("");
+  }
+
+  // ---- leaked secrets ----
   if (secretHits.length > 0) {
     const reds = secretHits.filter((h) => h.sev === "red");
     const yels = secretHits.filter((h) => h.sev === "yellow");
-    if (reds.length) redCount++;
+    if (reds.length) { redCount++; todo.push("Remove leaked secret keys from your code and rotate them."); }
     if (yels.length) yelCount++;
-    console.log("  " + bold((reds.length ? "🔴" : "🟡") + " Secret keys found in your code.") );
+    console.log("  " + bold((reds.length ? "🔴" : "🟡") + " Secret keys found in your code."));
     const seen = new Set();
     for (const h of secretHits) {
-      const k = h.name + h.file;
+      const k = h.name + h.file + h.line;
       if (seen.has(k)) continue; seen.add(k);
       const label = h.sev === "red" ? bold(h.name) : h.name;
-      console.log("       " + label + dim("  in " + h.file));
+      console.log("       " + label + dim(`  ${h.file}:${h.line}  (${h.masked})`));
       console.log(dim("         " + h.why));
     }
     console.log(green("     FIX: ") + "Move these into environment variables (a .env file), never in code.");
@@ -302,14 +368,15 @@ code and never sends your code anywhere.
     console.log("");
   }
 
-  // ---- Result: NEXT_PUBLIC trap ----
+  // ---- NEXT_PUBLIC trap ----
   if (publicTrapHits.length > 0) {
     yelCount++;
+    todo.push("Rename any NEXT_PUBLIC_/VITE_ secret so it isn't shipped to the browser.");
     const seen = new Set();
     console.log("  " + yellow("🟡 A secret may be exposed to the browser via a PUBLIC variable."));
     for (const h of publicTrapHits) {
-      const k = h.varName + h.file; if (seen.has(k)) continue; seen.add(k);
-      console.log("       " + bold(h.varName) + dim("  in " + h.file));
+      const k = h.varName + h.file + h.line; if (seen.has(k)) continue; seen.add(k);
+      console.log("       " + bold(h.varName) + dim(`  ${h.file}:${h.line}`));
     }
     console.log(dim("     Anything starting with NEXT_PUBLIC_ / VITE_ / REACT_APP_ is shipped to"));
     console.log(dim("     the browser where anyone can read it. Secrets must NOT use that prefix."));
@@ -317,38 +384,41 @@ code and never sends your code anywhere.
     console.log("");
   }
 
-  // ---- Result: .env committed ----
+  // ---- .env committed ----
   if (env.isGitRepo && env.committed.length > 0) {
     redCount++;
-    console.log("  " + bold("🔴 Your secrets file is uploaded to Git.") );
-    console.log("     These files are tracked by git (so they may be on GitHub for anyone to see):");
+    todo.push("Stop tracking your .env file in git and rotate the keys inside it.");
+    console.log("  " + bold("🔴 Your secrets file is uploaded to Git."));
+    console.log("     Tracked by git (so it may be on GitHub for anyone to see):");
     for (const f of env.committed) console.log("       " + bold(f));
     console.log(green("     FIX: ") + "Run: " + bold("git rm --cached " + env.committed.join(" ")));
-    console.log(dim("       Add '.env' to your .gitignore, commit, then rotate every key inside it."));
+    console.log(dim("       Add '.env' to .gitignore, commit, then rotate every key inside it."));
     console.log("");
   } else if (env.isGitRepo && !env.gitignoreHasEnv && existsSync(join(ROOT, ".env"))) {
     yelCount++;
-    console.log("  " + yellow("🟡 You have a .env file but it's not in .gitignore.") );
-    console.log(green("     FIX: ") + "Add a line with '.env' to your .gitignore so you don't upload it by accident.");
+    todo.push("Add '.env' to your .gitignore so you don't upload it by accident.");
+    console.log("  " + yellow("🟡 You have a .env file but it's not in .gitignore."));
+    console.log(green("     FIX: ") + "Add a line with '.env' to your .gitignore.");
     console.log("");
   }
 
-  // ---- summary ----
+  // ---- summary + fix-this-first ----
   line();
   if (redCount === 0 && yelCount === 0) {
-    console.log("  " + green(bold("✅ No leaks found.")) + " The big stuff looks safe. Ship it.");
-    console.log(dim("  (This checks the most common holes, not every possible one.)"));
+    console.log("  " + green(bold("✅ No leaks found.")) + " The big stuff looks safe.");
+    console.log(dim("  (Checks the most common holes, not every possible one — not a full audit.)"));
   } else {
     const parts = [];
     if (redCount) parts.push(red(bold(`${redCount} serious`)));
     if (yelCount) parts.push(yellow(`${yelCount} to look at`));
     console.log("  " + bold("Summary: ") + parts.join(", ") + ".");
-    if (redCount) console.log("  " + red("Fix the 🔴 items before you put this online."));
+    console.log("");
+    console.log("  " + bold("Fix these first:"));
+    todo.forEach((t, i) => console.log("    " + bold((i + 1) + ".") + " " + t));
   }
   line();
-  console.log(dim("  vibesafe is free + open source. Star it / share it: github.com/matthew15allan/vibesafe"));
+  console.log(dim("  Free + open source. Star it / share it: github.com/matthew15allan/vibesafe"));
   console.log("");
-
   process.exitCode = redCount > 0 ? 1 : 0;
 }
 

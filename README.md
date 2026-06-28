@@ -22,7 +22,7 @@ That's it. It reads your project, **changes nothing, and sends your code nowhere
 ## What it checks
 
 1. **🔴 Is your database open to the world?**
-   If you use Supabase, it tests — using only your *public* key, the same way a stranger could — whether your tables actually hand back real data with no login. If they do, anyone can read your users' info right now. It tells you which tables and how to lock them.
+   If you use **Supabase or Firebase**, it tests — using only your *public* key, the same way a stranger could — whether your database actually hands back real data with no login. If it does, anyone can read your users' info right now. It tells you exactly what's exposed and how to lock it.
 
 2. **🔴 Are your secret keys exposed?**
    Scans your code for keys that should never be visible — Stripe, OpenAI, Anthropic, AWS, GitHub, your Supabase service ("god-mode") key, private keys. Including the classic trap where an AI tool tells you to use a `NEXT_PUBLIC_` / `VITE_` / `REACT_APP_` name that quietly ships your secret to the browser.
